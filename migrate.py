@@ -28,6 +28,10 @@ def check(ok, why):
         raise RuntimeError(why)
 
 
+class TemporaryReadError(RuntimeError):
+    pass
+
+
 def api(path, body=None):
     request = urllib.request.Request(
         "https://api.hetzner.cloud/v1/" + path,
@@ -38,6 +42,8 @@ def api(path, body=None):
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
     except urllib.error.HTTPError as e:
+        if body is None and (e.code == 429 or 500 <= e.code < 600):
+            raise TemporaryReadError(f"{path}: HTTP {e.code}") from e
         raise RuntimeError(f"{path}: HTTP {e.code}: {e.read(600)!r}") from e
 
 
@@ -52,6 +58,10 @@ def action(path, body=None):
     a = api(path, body or {})["action"]
     print(path, "action", a["id"], flush=True)
 
+    await_action(a)
+
+
+def await_action(a):
     def done():
         result = api(f"actions/{a['id']}")["action"]
         check(result["status"] != "error", result.get("error"))
@@ -152,8 +162,60 @@ def sync(src, dst, stage, final=False):
     print("sync seconds", round(time.monotonic() - start, 1), flush=True)
 
 
-def main(args, file):
+def watch(args, file, config):
+    old = int(config["source"])
+    check(args.confirm == f"WATCH-{old}", "paid creation and staging require --confirm WATCH-ID")
+    check(not file.exists(), "existing migration; inspect status")
+    location = None
+    while True:
+        check(json.loads(Path(args.config).read_text()) == config, "config changed")
+        try:
+            current = server(old)
+            loc = current["location"]["name"]
+            check(current["server_type"]["name"] == "cax11" and current["status"] == "running"
+                  and loc == (location or loc), "source changed or offline")
+            location = loc
+            result = api("server_types?name=cax21")["server_types"]
+            target, = [t for t in result if t["name"] == "cax21"]
+            if any(x["name"] == loc and x["available"] is True for x in target["locations"]):
+                break
+            reason = f"CAX21 unavailable in {loc}"
+        except (TemporaryReadError, urllib.error.URLError, TimeoutError) as exc:
+            reason = f"temporary read failure: {exc}"
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), reason, "retry in 300s", flush=True)
+        time.sleep(300)
+
+    # Use the same locked state and approved configuration. Never retry a POST.
+    main(argparse.Namespace(step="create", config=args.config, confirm=f"CREATE-{old}"),
+         file, approved=config, available_location=location)
+    st = json.loads(file.read_text())
+    new = st["target"]
+    if st.get("creation_action"):
+        await_action({"id": st["creation_action"]})
+
+    def ready():
+        d = server(new)
+        if d["status"] != "running" or not d["public_net"].get("ipv4"):
+            return False
+        if not any(f["id"] == int(config["firewall"]) and f["status"] == "applied"
+                   for f in d["public_net"]["firewalls"]):
+            return False
+        try:
+            ssh(("cax-new", address(d)),
+                "if command -v cloud-init >/dev/null; then cloud-init status --wait; fi\n"
+                f"systemctl is-active --quiet {UNIT}", 30)
+            return True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+
+    wait(ready, 900)
+    main(argparse.Namespace(step="prepare", config=args.config, confirm=None), file, approved=config)
+    print(f"Ready: {old} -> {new}. Manual cutover required within one hour.", flush=True)
+
+
+def main(args, file, approved=None, available_location=None):
     c = json.loads(Path(args.config).read_text())
+    check(approved is None or approved == c, "config changed")
     old, snap, fw, key = [int(c[k]) for k in ("source", "snapshot", "firewall", "ssh_key")]
     apps = c["services"]
     check(isinstance(apps, list) and apps and all(
@@ -167,6 +229,8 @@ def main(args, file):
         check(st["config"] == c, "config changed")
     def save(phase):
         persist(file, st, phase)
+    if args.step == "watch":
+        return watch(args, file, c)
     if args.step == "status":
         print(st.get("phase", "new"))
         for i in [old, st.get("target")]:
@@ -186,10 +250,13 @@ def main(args, file):
         img = api(f"images/{snap}")["image"]
         check(img["type"] == "snapshot" and img["architecture"] == "arm"
               and img["status"] == "available", "need prepared ARM snapshot")
-        types = api("server_types?name=cax21")["server_types"]
-        t, = [x for x in types if x["name"] == "cax21"]
-        check(any(x["name"] == loc and x["available"] for x in t["locations"]),
-              "CAX21 unavailable in " + loc)
+        if available_location is not None:
+            check(loc == available_location, "source moved")
+        else:
+            types = api("server_types?name=cax21")["server_types"]
+            t, = [x for x in types if x["name"] == "cax21"]
+            check(any(x["name"] == loc and x["available"] for x in t["locations"]),
+                  "CAX21 unavailable in " + loc)
         print("source", old, loc, src[1], "snapshot", snap, "firewall", fw)
         if args.step == "plan":
             return
@@ -201,6 +268,7 @@ def main(args, file):
             public_net={"enable_ipv4": True, "enable_ipv6": False},
             start_after_create=True))
         st["target"] = created["server"]["id"]
+        st["creation_action"] = (created.get("action") or {}).get("id")
         save("created")
         print("target", st["target"], "verify cloud actions, firewall and SSH keys")
         return
@@ -303,14 +371,15 @@ exit 1""")
 if __name__ == "__main__":
     os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("step", choices=["plan", "create", "prepare", "cutover", "status"])
+    p.add_argument("step", choices=["watch", "plan", "create", "prepare", "cutover", "status"])
     p.add_argument("--config", default="migration.json")
     p.add_argument("--confirm")
     args = p.parse_args()
     file = Path(args.config).resolve().with_suffix(".state")
     with file.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
+            if args.step != "status":
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             main(args, file)
         except Exception as exc:
             sys.exit(f"STOP: {exc}. Inspect status and MIGRATION.md before recovery.")
