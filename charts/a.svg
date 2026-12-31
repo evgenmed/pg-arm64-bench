@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="380" viewBox="0 0 960 380"><rect width="960" height="380" fill="#f5f8fc"/><g font-family="DejaVu Sans, Arial, sans-serif" fill="#152e46"><text x="24" y="35" font-size="21" font-weight="700">A · Нагрузка внутри ВМ раннера</text>
+<rect x="708" y="21" width="16" height="16" fill="#007870"/><text x="732" y="35" font-size="17" font-weight="400">nice 19</text>
+<rect x="834" y="21" width="16" height="16" fill="#b64b11"/><text x="858" y="35" font-size="17" font-weight="400">nice 0</text>
+<text x="24" y="68" font-size="16" font-weight="400">Конкурентов</text>
+<text x="203" y="68" font-size="20" font-weight="700">0</text>
+<rect x="12" y="86" width="936" height="88" fill="#ffffff"/><text x="24" y="125" font-size="19" font-weight="700">Ping-pong</text>
+<text x="24" y="150" font-size="17" font-weight="400">мкс</text>
+<rect x="203" y="103" width="1.31" height="21" fill="#007870"/><text x="210.31" y="120" font-size="17" font-weight="700">15</text>
+<rect x="203" y="136" width="1.23" height="21" fill="#b64b11"/><text x="210.23" y="153" font-size="17" font-weight="700">14</text>
+<rect x="12" y="182" width="936" height="88" fill="#ffffff"/><text x="24" y="221" font-size="19" font-weight="700">Цикл</text>
+<text x="24" y="246" font-size="17" font-weight="400">мс</text>
+<rect x="203" y="199" width="48.42" height="21" fill="#007870"/><text x="257.42" y="216" font-size="17" font-weight="700">249</text>
+<rect x="203" y="232" width="49.78" height="21" fill="#b64b11"/><text x="258.78" y="249" font-size="17" font-weight="700">256</text>
+<rect x="12" y="278" width="936" height="88" fill="#ffffff"/><text x="24" y="317" font-size="19" font-weight="700">SQL-запрос</text>
+<text x="24" y="342" font-size="17" font-weight="400">мс</text>
+<rect x="203" y="295" width="154" height="21" fill="#007870"/><text x="363" y="312" font-size="17" font-weight="700">176</text>
+<rect x="203" y="328" width="153.65" height="21" fill="#b64b11"/><text x="362.65" y="345" font-size="17" font-weight="700">175,6</text>
+<text x="453" y="68" font-size="20" font-weight="700">1</text>
+<rect x="453" y="103" width="0.7" height="21" fill="#007870"/><text x="459.7" y="120" font-size="17" font-weight="700">8</text>
+<rect x="453" y="136" width="0.7" height="21" fill="#b64b11"/><text x="459.7" y="153" font-size="17" font-weight="700">8</text>
+<rect x="453" y="199" width="49.39" height="21" fill="#007870"/><text x="508.39" y="216" font-size="17" font-weight="700">254</text>
+<rect x="453" y="232" width="49.58" height="21" fill="#b64b11"/><text x="508.58" y="249" font-size="17" font-weight="700">255</text>
+<rect x="453" y="295" width="153.39" height="21" fill="#007870"/><text x="612.39" y="312" font-size="17" font-weight="700">175,3</text>
+<rect x="453" y="328" width="153.65" height="21" fill="#b64b11"/><text x="612.65" y="345" font-size="17" font-weight="700">175,6</text>
+<text x="703" y="68" font-size="20" font-weight="700">2</text>
+<rect x="703" y="103" width="10.32" height="21" fill="#007870"/><text x="719.32" y="120" font-size="17" font-weight="700">118</text>
+<rect x="703" y="136" width="174.13" height="21" fill="#b64b11"/><text x="883.13" y="153" font-size="17" font-weight="700">1990</text>
+<rect x="703" y="199" width="164.11" height="21" fill="#007870"/><text x="873.11" y="216" font-size="17" font-weight="700">844</text>
+<rect x="703" y="232" width="51.53" height="21" fill="#b64b11"/><text x="760.53" y="249" font-size="17" font-weight="700">265</text>
+<rect x="703" y="295" width="161" height="21" fill="#007870"/><text x="870" y="312" font-size="17" font-weight="700">184</text>
+<rect x="703" y="328" width="160.65" height="21" fill="#b64b11"/><text x="869.65" y="345" font-size="17" font-weight="700">183,6</text>
+</g></svg>
