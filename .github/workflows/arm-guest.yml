@@ -34,7 +34,7 @@ jobs:
           cp "$(command -v busybox)" root/bin/busybox
           ln -s busybox root/bin/sh
           ln -s python3.12 root/usr/bin/python3
-          { ldd /usr/bin/{python3.12,nice} "$D"/bin/{postgres,initdb,pg_ctl} /usr/lib/python3/dist-packages/psycopg2/*.so /usr/lib/python3.12/lib-dynload/*.so || true; } | awk '/=> \//{print $3} /^\s*\//{print $1}' | sort -u > libs
+          { ldd /usr/bin/{python3.12,nice} "$D"/bin/{postgres,initdb,pg_ctl} /usr/lib/python3/dist-packages/psycopg2/*.so /usr/lib/python3.12/lib-dynload/*.so || true; } | awk '/=> \//{print $3} /^\s*\//{print $1}' | grep -v ":$" | sort -u > libs
           echo /lib/ld-linux-aarch64.so.1 >> libs
           xargs -a libs cp -L --parents -t root
           echo 'root:x:0:0:root:/:/bin/sh' >root/etc/passwd
