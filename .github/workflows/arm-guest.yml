@@ -1,0 +1,242 @@
+name: ARM64 guest - external vCPU contention (QEMU TCG, no KVM)
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/arm-guest.yml']
+permissions: {}
+jobs:
+  guest:
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [0]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      ROUND: ${{ matrix.round }}
+    steps:
+      - name: Build isolated ARM64 Linux guest and test scheduler interference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          lscpu | grep -E 'Model name|CPU.s.:'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm busybox-static postgresql-16 python3-psycopg2 cpio linux-image-virtual >/dev/null
+          qemu-system-aarch64 --version
+          kernel=$(ls /boot/vmlinuz-*-generic | sort -V | tail -1)
+          sudo cat "$kernel" > Image
+          file Image
+          mkdir -p root/{bin,dev,proc,sys,tmp,etc,usr/bin,usr/lib/python3/dist-packages}
+          D=/usr/lib/postgresql/16
+          cp -a --parents "$D/lib" /usr/share/postgresql/16 /usr/lib/python3.12 /usr/lib/python3/dist-packages/psycopg2 /usr/share/zoneinfo/UTC root
+          cp -L --parents /usr/bin/{python3.12,nice} "$D"/bin/{postgres,initdb,pg_ctl} root
+          cp "$(command -v busybox)" root/bin/busybox
+          ln -s busybox root/bin/sh
+          ln -s python3.12 root/usr/bin/python3
+          { ldd /usr/bin/{python3.12,nice} "$D"/bin/{postgres,initdb,pg_ctl} /usr/lib/python3/dist-packages/psycopg2/*.so /usr/lib/python3.12/lib-dynload/*.so || true; } | awk '/=> \//{print $3} /^\s*\//{print $1}' | sort -u > libs
+          echo /lib/ld-linux-aarch64.so.1 >> libs
+          xargs -a libs cp -L --parents -t root
+          echo 'root:x:0:0:root:/:/bin/sh' >root/etc/passwd
+          echo 'bench:x:1000:1000:bench:/tmp:/bin/sh' >>root/etc/passwd
+          echo 'bench:x:1000:' >root/etc/group
+          echo '127.0.0.1 localhost' >root/etc/hosts
+          echo "$ROUND" >root/round
+          cat >root/init <<'INIT'
+          #!/bin/sh
+          export PATH=/bin:/usr/bin:/usr/lib/postgresql/16/bin
+          /bin/busybox --install -s /bin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev
+          exec </dev/console >/dev/console 2>&1
+          mkdir /dev/shm
+          mount -t tmpfs tmpfs /dev/shm
+          chmod 1777 /tmp /dev/shm
+          export HOME=/tmp LC_ALL=C N=1 ROUND=$(cat /round)
+          cd /tmp
+          cp /cpu_probe.py .
+          uname -a
+          python3 -u /entry.py && echo COMPLETE || echo FAILED
+          poweroff -f
+          INIT
+          chmod +x root/init
+          cat >root/entry.py <<'ENTRY'
+          import os, subprocess as sp
+          os.setgid(1000)
+          os.setuid(1000)
+          sp.run(['initdb','-D','/tmp/db','-U','bench','-A','trust','--no-locale','-E','UTF8'],check=True)
+          sp.run(['pg_ctl','-D','/tmp/db','-o',"-h '' -k /tmp -c shared_buffers=768MB -c autovacuum=off -c jit=off",'-w','start'],check=True)
+          sp.run(['python3','-u','/bench.py'],check=True)
+          sp.run(['pg_ctl','-D','/tmp/db','-m','fast','stop'],check=True)
+          ENTRY
+          cat >root/cpu_probe.py <<'PROBE'
+          import json
+          import os
+          import statistics
+          import sys
+          import time
+
+          LOG = sys.argv[1] if len(sys.argv) > 1 else "cpu_probe.log"
+          STATE = LOG + ".stat"
+
+          def ping_pong_us(round_trips=4000):
+              to_child_r, to_child_w = os.pipe()
+              to_parent_r, to_parent_w = os.pipe()
+              if os.fork() == 0:
+                  for _ in range(round_trips):
+                      os.read(to_child_r, 1)
+                      os.write(to_parent_w, b"x")
+                  os._exit(0)
+              started = time.perf_counter()
+              for _ in range(round_trips):
+                  os.write(to_child_w, b"x")
+                  os.read(to_parent_r, 1)
+              elapsed = time.perf_counter() - started
+              os.wait()
+              for fd in (to_child_r, to_child_w, to_parent_r, to_parent_w):
+                  os.close(fd)
+              return elapsed / round_trips * 1e6
+
+          def cpu_shares():
+              now = list(map(int, open("/proc/stat").readline().split()[1:9]))
+              busy = steal = "-"
+              try:
+                  before = json.load(open(STATE))
+                  delta = [a - b for a, b in zip(now, before)]
+                  total = sum(delta)
+                  if total > 0:
+                      idle, iowait, stolen = delta[3], delta[4], delta[7]
+                      busy = "%.0f" % (100 * (total - idle - iowait) / total)
+                      steal = "%.1f" % (100 * stolen / total)
+              except (OSError, ValueError):
+                  pass
+              json.dump(now, open(STATE, "w"))
+              return busy, steal
+
+          pings = [ping_pong_us() for _ in range(6)]
+          started = time.perf_counter()
+          x = 0
+          for i in range(2_000_000):
+              x += i * i % 7
+          loop = (time.perf_counter() - started) * 1000
+          busy, steal = cpu_shares()
+          line = "%s pipe_us_med=%.0f pipe_us_max=%.0f loop_ms=%.0f load=%s busy=%s%% steal=%s%%\n" % (
+              time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              statistics.median(pings),
+              max(pings),
+              loop,
+              open("/proc/loadavg").read().split()[0],
+              busy,
+              steal,
+          )
+          open(LOG, "a").write(line)
+          sys.stdout.write(line)
+          PROBE
+          cat >root/bench.py <<'TEST'
+          import os,subprocess as sp,psycopg2,time,statistics as st,re,sys,random,statistics
+          N=int(os.environ['N'])
+          A,B=sorted(os.sched_getaffinity(0))[:2]
+          print('vCPU',A,B,'repeats',N)
+          db=psycopg2.connect(host='/tmp',dbname='postgres',user='bench')
+          print('workers nice pipe_us_med pipe_us_max loop_ms sql_ms backend_cpu_ms runqueue_ms')
+          db.autocommit=True
+          c=db.cursor()
+          pid=db.get_backend_pid()
+          os.sched_setaffinity(pid,{A,B})
+          print(db.server_version,os.sched_getaffinity(pid),os.getpriority(os.PRIO_PROCESS,pid))
+          c.execute('set max_parallel_workers_per_gather=0; set jit=off;create unlogged table if not exists bench as select i,i%1000 v from generate_series(1,3000000) i')
+          q='select i,v from bench where v<100'
+          c.execute(q)
+          c.execute('explain (analyze,buffers,timing off) '+q)
+          plan=str(c.fetchall()); print(plan)
+          if 'read=' in plan.split('Planning:')[0]: raise RuntimeError('Table not fully cached')
+          def stat():return list(map(int,open(f'/proc/{pid}/schedstat').read().split()[:2]))
+          rows={}
+          rand=random.Random(17)
+          for i in [int(os.environ["ROUND"])]:
+           keys=[(k,n) for k in [0,1,3] for n in [0,19]]
+           rand.seed(17+i);rand.shuffle(keys)
+           for k,n in keys:
+            print('LOAD',k)
+            time.sleep(.5)
+            def sql():
+             a=stat();t=time.perf_counter();c.execute(q);ms=1000*(time.perf_counter()-t);b=stat()
+             return [round(ms,1)]+[round((l-h)/1e6,1) for h,l in zip(a,b)]
+            def test():
+             return sp.check_output(['nice','-n',str(n),sys.executable,'cpu_probe.py'],text=True,timeout=200)
+            if i%2:res=sql()
+            s=test()
+            if not i%2:res=sql()
+            r=list(map(int,re.findall(r'=(\d+)',s)[:3]))+res
+            print('RESULT',i,k,n,*r)
+          print('LOAD 0')
+          time.sleep(.5)
+          db.close()
+          def ping_pong_us(round_trips=4000):
+              os.sched_setaffinity(0,{A})
+              to_child_r, to_child_w = os.pipe()
+              to_parent_r, to_parent_w = os.pipe()
+              if os.fork() == 0:
+                  os.sched_setaffinity(0,{dest})
+                  for _ in range(round_trips):
+                      os.read(to_child_r, 1)
+                      os.write(to_parent_w, b"x")
+                  os._exit(0)
+              started = time.perf_counter()
+              for _ in range(round_trips):
+                  os.write(to_child_w, b"x")
+                  os.read(to_parent_r, 1)
+              elapsed = time.perf_counter() - started
+              os.wait()
+              for fd in (to_child_r, to_child_w, to_parent_r, to_parent_w):
+                  os.close(fd)
+              return elapsed / round_trips * 1e6
+
+
+          for i in [int(os.environ["ROUND"])]:
+           for dest in ([A,B] if i%2==0 else [B,A]):
+            print('placement',A,dest,round(st.median([ping_pong_us() for j in range(6)]),3))
+          print("MEASURED")
+          TEST
+          (cd root && find . | cpio --quiet -o -H newc --owner=0:0) >guest.cpio
+          timeout 720 /usr/bin/python3 -u - <<'HOST'
+          import os,signal,subprocess as sp,re,sys,pathlib
+          cpus=sorted(os.sched_getaffinity(0))
+          assert len(cpus)>=4
+          os.sched_setaffinity(0,cpus[2:])
+          vm=sp.Popen('qemu-system-aarch64 -machine virt,gic-version=3 -cpu max -accel tcg,thread=multi -smp 2 -m 4096 -nodefaults -display none -serial stdio -no-reboot -nic none -kernel Image -initrd guest.cpio'.split()+['-append','console=ttyAMA0 rdinit=/init panic=1 quiet'],stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,errors='replace')
+          jobs=[]
+          def clear():
+           for p in jobs:p.terminate();p.wait()
+           jobs.clear()
+          def stats():
+           return [list(map(int,(t/'schedstat').read_text().split()[:2])) for t in ts]
+          ok=False
+          try:
+           for line in vm.stdout:
+            line=line.strip()
+            print(line)
+            if line.startswith('Linux ') and 'aarch64' in line:
+             ts=sorted(t for t in pathlib.Path('/proc/%s/task'%vm.pid).iterdir() if re.match(r'CPU [01]/TCG',(t/'comm').read_text()))
+             print('TCG threads',ts)
+             assert len(ts)==2
+             for j,t in enumerate(ts):os.sched_setaffinity(int(t.name),[cpus[j]])
+            if re.fullmatch(r'LOAD [013]',line):
+             clear()
+             for cpu in cpus[:2]:
+              for _ in range(int(line[-1])):
+               jobs.append(sp.Popen(['taskset','-c',str(cpu),sys.executable,'-c','import signal; signal.alarm(240)\nwhile True: pass']))
+             before=stats()
+            if line.startswith('RESULT '):
+             after=stats()
+             print('HOST vCPU run / queue ms',[[round((y-x)/1e6,1) for x,y in zip(a,b)] for a,b in zip(before,after)])
+             clear()
+            if line=='COMPLETE':ok=True;break
+            if line=='FAILED':break
+          finally:
+           clear()
+           vm.terminate()
+           vm.wait(timeout=10)
+          assert ok
+          HOST
