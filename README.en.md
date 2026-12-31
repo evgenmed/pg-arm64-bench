@@ -6,6 +6,8 @@ Can the time it takes two processes to exchange a byte predict how much a Postgr
 
 **Pipe latency alone was a poor predictor.** In experiment A, a round trip took almost eight times as long under load, while the query took only 4.55% longer. In experiment B, the query took 4.47 times as long even though the guest reported 0.0% steal time in every available sample.
 
+[Hetzner CAX11 → CAX21 migration guide (Russian)](MIGRATION.md) · [Script](migrate.py) · Experimental. Moving the Primary IPv4 requires both VMs to be off.
+
 ## Results at `nice 19`
 
 Both experiments ran on GitHub Actions. The Python probe ran at `nice 19` and PostgreSQL at `nice 0`. Each value is the median of five runs with no added load or with the highest load tested.
