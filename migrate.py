@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import statistics
 import subprocess
@@ -200,6 +201,104 @@ def sync(src, dst, stage, final=False):
     print("sync seconds", round(time.monotonic() - start, 1), flush=True)
 
 
+def operator_id():
+    chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    check(re.fullmatch(r"[1-9][0-9]*", chat) and
+          re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", os.getenv("TELEGRAM_BOT_TOKEN", "").strip()),
+          "Telegram control requires a bot token and a positive private chat ID")
+    return int(chat)
+
+
+def telegram(method, **payload):
+    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/{method}",
+            data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=payload.get("timeout", 0) + 8) as response:
+            result = json.load(response)
+        if result.get("ok") is True:
+            return result["result"]
+    except Exception:
+        pass  # Telegram URLs include a secret. Never rethrow the raw exception.
+    raise RuntimeError("Telegram failed: " + method)
+
+
+def best_effort(method, **kwargs):
+    try:
+        telegram(method, **kwargs)
+    except RuntimeError:
+        print("Telegram failed:", method, file=sys.stderr)
+
+
+def decision(args, file, st, config):
+    """Called under the migration lock. Each prompt is valid only in this process."""
+    uid = operator_id()
+    check(st.get("phase") == "ready", "expected ready")
+    old, new = int(config["source"]), st["target"]
+    end = st["at"] + 3600
+    deadline = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(end))
+    label = f"CAX11 #{old} → CAX21 #{new}"
+    offset = 0
+    for final in (False, True):
+        check(st["at"] <= time.time() < end, "approval expired")
+        nonce = secrets.token_hex(16)
+        yes, no = "yes:" + nonce, "no:" + nonce
+        title = "⚠️ Остановить сайт и перенести Primary IPv4?" if final else "✅ Предварительная копия готова."
+        button = "Подтвердить переключение" if final else "Перейти к подтверждению"
+        text = (f"{label}\n{title}\nДо {deadline}. Будет простой на время синхронизации "
+                "и перезапуска. Отмена оставит обе ВМ платными.")
+        msg = telegram("sendMessage", chat_id=uid, text=text, reply_markup={"inline_keyboard": [
+            [{"text": button, "callback_data": yes}],
+            [{"text": "Отменить переключение", "callback_data": no}]]})
+        mid = msg["message_id"]
+        try:
+            while True:
+                left = end - time.time()
+                check(0 < left <= 3600, "approval expired")
+                updates = telegram("getUpdates", offset=offset, timeout=min(20, int(left)),
+                                   allowed_updates=["callback_query"])
+                accepted = False
+                for update in updates:
+                    offset = update["update_id"] + 1
+                    cb = update.get("callback_query")
+                    if not cb:
+                        continue
+                    message = cb.get("message", {})
+                    chat = message.get("chat", {})
+                    valid = (cb.get("from", {}).get("id") == uid and chat.get("id") == uid
+                             and chat.get("type") == "private" and message.get("message_id") == mid
+                             and cb.get("data") in (yes, no) and st["at"] <= time.time() < end)
+                    if not valid:
+                        best_effort("answerCallbackQuery", callback_query_id=cb["id"],
+                                    text="Кнопка недействительна.")
+                        continue
+                    cancel = cb["data"] == no
+                    if cancel:
+                        persist(file, st, "cancelled")
+                    best_effort("answerCallbackQuery", callback_query_id=cb["id"],
+                                text="Отменено" if cancel else "Принято")
+                    if cancel:
+                        notify(f"{label}. Переключение отменено. Обе ВМ сохранены и оплачиваются.")
+                        return
+                    accepted = True
+                    break
+                if accepted:
+                    break
+        finally:
+            best_effort("editMessageReplyMarkup", chat_id=uid, message_id=mid,
+                        reply_markup={"inline_keyboard": []})
+    check(json.loads(file.read_text()) == st, "state changed")
+    try:
+        main(argparse.Namespace(step="cutover", config=args.config, confirm=f"MOVE-{old}-{new}"),
+             file, approved=config)
+    except Exception:
+        notify(f"⚠️ {label}. Ошибка переключения. Проверьте status, владельца IP и обе БД. "
+               "Не запускайте старую ВМ без проверки.")
+        raise
+    notify(f"✅ {label}. Локальная проверка прошла. Проверьте сайт снаружи и данные PostgreSQL.")
+
+
 def watch(args, file, config):
     old = int(config["source"])
     check(args.confirm == f"WATCH-{old}", "paid creation and staging require --confirm WATCH-ID")
@@ -249,8 +348,9 @@ def watch(args, file, config):
             return False
 
     wait(ready, 900)
-    main(argparse.Namespace(step="prepare", config=args.config, confirm=None), file, approved=config)
-    print(f"Ready: {old} -> {new}. Manual cutover required within one hour.", flush=True)
+    main(argparse.Namespace(step="prepare", config=args.config, confirm=None,
+                            telegram_control=getattr(args, "telegram_control", False)),
+         file, approved=config)
 
 
 def main(args, file, approved=None, available_location=None):
@@ -269,6 +369,13 @@ def main(args, file, approved=None, available_location=None):
         check(st["config"] == c, "config changed")
     def save(phase):
         persist(file, st, phase)
+    control = getattr(args, "telegram_control", False)
+    if control or args.step == "telegram-wait":
+        check(args.step in ("watch", "prepare", "telegram-wait"), "unexpected control flag")
+        operator_id()
+        check(not telegram("getWebhookInfo").get("url"), "use a dedicated bot without webhook")
+    if args.step == "telegram-wait":
+        return decision(args, file, st, c)
     if args.step == "watch":
         return watch(args, file, c)
     if args.step == "status":
@@ -351,6 +458,8 @@ test "$(cat /etc/postgresql/16/main/start.conf | grep -v '^#' | xargs)" = auto
         sync(src, dst, stage)
         st["at"] = time.time()
         save("ready")
+        if control:
+            return decision(args, file, st, c)
         deadline = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(st["at"] + 3600))
         notify(f"✅ CAX11 #{old} → CAX21 #{new}. Предварительная копия готова. "
                f"Рабочий сервер и IP не переключены. Запустите cutover вручную до {deadline}.")
@@ -414,9 +523,11 @@ exit 1""")
 if __name__ == "__main__":
     os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("step", choices=["telegram-test", "watch", "plan", "create", "prepare", "cutover", "status"])
+    p.add_argument("step", choices=["telegram-wait", "telegram-test", "watch", "plan", "create", "prepare", "cutover", "status"])
     p.add_argument("--config", default="migration.json")
     p.add_argument("--confirm")
+    p.add_argument("--telegram-control", action="store_true",
+                   help="allow two-step private chat approval after watch or prepare")
     args = p.parse_args()
     if args.step == "telegram-test":
         if not notify("🔔 Hetzner CAX11 → CAX21. Проверка уведомлений. Миграция не запущена."):
@@ -432,7 +543,9 @@ if __name__ == "__main__":
             except BenchmarkFailed:
                 raise
             except Exception:
-                if args.step in ("watch", "prepare"):
+                if args.step in ("watch", "prepare", "telegram-wait") and not (
+                        file.exists() and json.loads(file.read_text()).get("phase") not in
+                        ("creating", "created", "staging", "ready")):
                     notify(f"⚠️ Ошибка на этапе {args.step}. Проверьте журнал, status "
                            "и Hetzner Console. Созданная ВМ может оставаться платной.")
                 raise
