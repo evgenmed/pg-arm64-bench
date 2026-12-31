@@ -106,3 +106,58 @@ class Migration(unittest.TestCase):
             self.step("cutover", "MOVE-1-2")
         self.assertEqual(self.posts[-1], "servers/1/actions/shutdown")
         self.assertEqual(self.owners[11], 1)
+
+    def test_watch_only_local_capacity_and_transient_error(self):
+        results = iter([m.TemporaryReadError("HTTP 503"), False, True])
+
+        def availability(path, body=None):
+            if path.startswith("server_types?"):
+                value = next(results)
+                if isinstance(value, Exception):
+                    raise value
+                return {"server_types": [dict(name="cax21", locations=[
+                    dict(name="fsn1", available=True), dict(name="hel1", available=value)])]}
+            return self.api(path, body)
+
+        with patch.object(m, "api", availability), patch.object(m.time, "sleep") as delay:
+            self.step("watch", "WATCH-1")
+        self.assertEqual([c.args for c in delay.call_args_list], [(300,), (300,)])
+        self.assertEqual(json.loads(self.file.read_text())["phase"], "ready")
+        self.assertEqual(self.posts, ["servers"])
+        self.assertEqual(self.owners, {11: 1, 12: 2})
+        with self.assertRaisesRegex(RuntimeError, "existing migration"):
+            self.step("watch", "WATCH-1")
+        self.assertEqual(self.posts, ["servers"])
+
+    def test_watch_requires_consent(self):
+        with self.assertRaisesRegex(RuntimeError, "WATCH-"):
+            self.step("watch")
+        self.assertFalse(self.posts)
+
+    def test_watch_no_retry_on_uncertain_creation(self):
+        def timeout(path, body=None):
+            if path == "servers":
+                self.posts.append(path)
+                raise TimeoutError("lost response")
+            return self.api(path, body)
+        with patch.object(m, "api", timeout):
+            with self.assertRaises(TimeoutError):
+                self.step("watch", "WATCH-1")
+            with self.assertRaisesRegex(RuntimeError, "existing migration"):
+                self.step("watch", "WATCH-1")
+        self.assertEqual(self.posts, ["servers"])
+        self.assertEqual(json.loads(self.file.read_text())["phase"], "creating")
+
+    def test_watch_waits_for_boot(self):
+        attempts = []
+        def boot(host, cmd, timeout=180):
+            if "cloud-init status" in cmd:
+                attempts.append(host)
+                if len(attempts) == 1:
+                    raise subprocess.CalledProcessError(255, "ssh")
+            return self.shell(host, cmd, timeout)
+        with patch.object(m, "ssh", boot), patch.object(m.time, "sleep") as delay:
+            self.step("watch", "WATCH-1")
+        self.assertEqual(len(attempts), 2)
+        delay.assert_called_once_with(3)
+        self.assertEqual(self.posts, ["servers"])
