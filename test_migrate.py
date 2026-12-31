@@ -1,0 +1,108 @@
+"""Offline contract simulations only. No network or privileged commands."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import migrate as m
+
+
+class Migration(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / "mig.state"
+        self.config = self.file.with_suffix(".json")
+        self.config.write_text(json.dumps(dict(source=1, snapshot=5, ssh_key=6,
+                                                firewall=7, services=["web.service"], health="/ready")))
+        self.posts = []
+        self.owners = {11: 1, 12: 2}
+        self.power = {1: "running", 2: "running"}
+        self.slow = self.diff = self.error = False
+        for name, fn in [("api", self.api), ("ssh", self.shell)]:
+            p = patch.object(m, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def step(self, step, confirm=None):
+        m.main(SimpleNamespace(step=step, config=str(self.config), confirm=confirm), self.file)
+
+    def api(self, path, body=None):
+        if path.startswith("images/"):
+            return {"image": dict(type="snapshot", architecture="arm", status="available")}
+        if path.startswith("server_types?"):
+            return {"server_types": [dict(name="cax21", locations=[dict(name="hel1", available=True)])]}
+        if body is not None:
+            self.posts.append(path)
+            if path == "servers":
+                return {"server": {"id": 2}}
+            kind, i, _, op = path.split("/")
+            if kind == "servers":
+                self.power[int(i)] = {"shutdown": "off", "poweron": "running"}[op]
+            else:
+                self.owners[int(i)] = body.get("assignee_id")
+            return {"action": {"id": 99}}
+        kind, i = path.split("/")
+        i = int(i)
+        if kind == "actions":
+            return {"action": {"status": "error" if self.error else "success"}}
+        if kind == "primary_ips":
+            return {"primary_ip": {"assignee_id": self.owners[i]}}
+        net = dict(ipv4=dict(id=10+i, ip=f"192.0.2.{i}"), firewalls=[dict(id=7, status="applied")])
+        return {"server": dict(location=dict(name="hel1"), volumes=[], image=dict(id=5),
+                               server_type=dict(name=f"cax{i}1"), public_net=net, status=self.power[i])}
+
+    def shell(self, host, cmd, timeout=180):
+        subprocess.run(["bash", "-n"], input=cmd, text=True, check=True)
+        if "echo stopped" in cmd:
+            return "stopped"
+        if "pg_control_system" in cmd:
+            return "12345"
+        if "END_PROBE" in cmd:
+            ms = 20 if self.slow and host[0] == "cax-new" else 10
+            return f"sql_ms={ms} pipe_us_med=15 loop_ms=200 sql_ram=1 nice=19 sql_rows=30000"
+        if "rsync -ni" in cmd and self.diff:
+            return "different"
+        return ""
+
+    def ready(self):
+        self.step("create", "CREATE-1")
+        self.step("prepare")
+
+    def test_success(self):
+        self.step("plan")
+        self.assertFalse(self.posts)
+        self.ready()
+        self.step("cutover", "MOVE-1-2")
+        self.assertEqual(self.owners, {11: 2, 12: None})
+        self.assertEqual(self.power, {1: "off", 2: "running"})
+        self.assertEqual(json.loads(self.file.read_text())["phase"], "local-health-ok")
+
+    def test_slow(self):
+        self.slow = True
+        with self.assertRaisesRegex(RuntimeError, "benchmark failed"):
+            self.ready()
+        self.assertEqual(self.posts, ["servers"])
+
+    def test_bad_confirmation(self):
+        self.ready()
+        with self.assertRaises(RuntimeError):
+            self.step("cutover")
+        self.assertEqual(self.posts, ["servers"])
+
+    def test_diff_blocks_transfer(self):
+        self.ready()
+        self.diff = True
+        with self.assertRaisesRegex(RuntimeError, "still differs"):
+            self.step("cutover", "MOVE-1-2")
+        self.assertEqual(self.posts, ["servers"])
+
+    def test_action_error(self):
+        self.ready()
+        self.error = True
+        with self.assertRaises(RuntimeError):
+            self.step("cutover", "MOVE-1-2")
+        self.assertEqual(self.posts[-1], "servers/1/actions/shutdown")
+        self.assertEqual(self.owners[11], 1)
