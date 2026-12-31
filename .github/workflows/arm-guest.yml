@@ -205,7 +205,7 @@ jobs:
           cpus=sorted(os.sched_getaffinity(0))
           assert len(cpus)>=4
           os.sched_setaffinity(0,cpus[2:])
-          vm=sp.Popen('qemu-system-aarch64 -machine virt,gic-version=3 -cpu max -accel tcg,thread=multi -smp 2 -m 4096 -nodefaults -display none -serial stdio -no-reboot -nic none -kernel Image -initrd guest.cpio'.split()+['-append','console=ttyAMA0 rdinit=/init panic=1 quiet'],stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,errors='replace')
+          vm=sp.Popen('qemu-system-aarch64 -name armpg,debug-threads=on -qmp unix:qmp.sock,server=on,wait=off -machine virt,gic-version=3 -cpu max -accel tcg,thread=multi -smp 2 -m 4096 -nodefaults -display none -serial stdio -no-reboot -nic none -kernel Image -initrd guest.cpio'.split()+['-append','console=ttyAMA0 rdinit=/init panic=1 quiet'],stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,errors='replace')
           jobs=[]
           def clear():
            for p in jobs:p.terminate();p.wait()
@@ -218,7 +218,19 @@ jobs:
             line=line.strip()
             print(line)
             if line.startswith('Linux ') and 'aarch64' in line:
-             ts=sorted(t for t in pathlib.Path('/proc/%s/task'%vm.pid).iterdir() if re.match(r'CPU [01]/TCG',(t/'comm').read_text()))
+             import socket,json
+             sk=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+             sk.connect('qmp.sock')
+             file=sk.makefile('rb')
+             file.readline()
+             def qmp(cmd):
+              sk.sendall(json.dumps(dict(execute=cmd)).encode()+b'\n')
+              while True:
+               msg=json.loads(file.readline())
+               if 'return' in msg:return msg['return']
+               if 'error' in msg:raise RuntimeError(msg)
+             qmp('qmp_capabilities')
+             ts=[pathlib.Path('/proc/%s/task/%s'%(vm.pid,x['thread-id'])) for x in qmp('query-cpus-fast')]
              print('TCG threads',ts)
              assert len(ts)==2
              for j,t in enumerate(ts):os.sched_setaffinity(int(t.name),[cpus[j]])
