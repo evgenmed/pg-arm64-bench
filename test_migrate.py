@@ -205,3 +205,82 @@ class Migration(unittest.TestCase):
             req = post.call_args.args[0]
             self.assertEqual(req.get_method(), "POST")
             self.assertEqual(json.loads(req.data), {"chat_id": "42", "text": "Тест"})
+
+
+    def control(self, bot, step="telegram-wait", chat="42"):
+        with (patch.dict(m.os.environ, TELEGRAM_BOT_TOKEN="123:test", TELEGRAM_CHAT_ID=chat),
+              patch.object(m, "telegram", bot), patch.object(m, "notify")):
+            m.main(SimpleNamespace(step=step, config=str(self.config), confirm="WATCH-1",
+                                   telegram_control=True), self.file)
+
+    def test_buttons_complete(self):
+        bot = Buttons(["other", "old", "wrongchat", "yes", "replay", "yes"])
+        self.control(bot, "watch")
+        self.assertEqual(bot.rejected, 4)
+        self.assertEqual(bot.removed, [1, 2])
+        self.assertEqual(self.owners[11], 2)
+        self.assertEqual(json.loads(self.file.read_text())["phase"], "local-health-ok")
+
+    def test_cancel_before_confirmation(self):
+        self.ready()
+        self.control(Buttons(["no"]))
+        self.assertEqual(json.loads(self.file.read_text())["phase"], "cancelled")
+        self.assertEqual(self.posts, ["servers"])
+
+    def test_cancel_final_blocks_manual_cutover(self):
+        self.ready()
+        self.control(Buttons(["yes", "no"]))
+        with self.assertRaisesRegex(RuntimeError, "not ready"):
+            self.step("cutover", "MOVE-1-2")
+        self.assertEqual(self.posts, ["servers"])
+
+    def test_expired_control(self):
+        self.ready()
+        with patch.object(m.time, "time", return_value=m.time.time()+3601):
+            with self.assertRaisesRegex(RuntimeError, "expired"):
+                self.control(Buttons([]))
+        self.assertEqual(self.posts, ["servers"])
+
+    def test_no_group_control(self):
+        with self.assertRaisesRegex(RuntimeError, "private chat"):
+            self.control(Buttons([]), "watch", "-42")
+        self.assertEqual(self.posts, [])
+
+    def test_failure_between_buttons(self):
+        self.ready()
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            self.control(Buttons(["yes", "offline"]))
+        self.assertEqual(json.loads(self.file.read_text())["phase"], "ready")
+        self.assertEqual(self.posts, ["servers"])
+
+
+class Buttons:
+    def __init__(self, choices):
+        self.choices = iter(choices)
+        self.sent = []
+        self.removed = []
+        self.rejected = 0
+
+    def __call__(self, method, **data):
+        if method == "getWebhookInfo":
+            return {"url": ""}
+        if method == "sendMessage":
+            self.sent.append(data["reply_markup"]["inline_keyboard"])
+            return {"message_id": len(self.sent)}
+        if method == "answerCallbackQuery":
+            self.rejected += data["text"] == "Кнопка недействительна."
+            return True
+        if method == "editMessageReplyMarkup":
+            self.removed.append(data["message_id"])
+            return True
+        if method != "getUpdates":
+            raise AssertionError(method)
+        choice = next(self.choices)
+        if choice == "offline":
+            raise RuntimeError("offline")
+        button = self.sent[-1][int(choice == "no")][0]["callback_data"]
+        cb = {"from": {"id": 41 if choice == "other" else 42}, "id": "q",
+              "message": {"message_id": 0 if choice == "old" else len(self.sent),
+                          "chat": {"type": "private", "id": 43 if choice == "wrongchat" else 42}},
+              "data": self.sent[0][0][0]["callback_data"] if choice == "replay" else button}
+        return [{"update_id": data["offset"], "callback_query": cb}]
