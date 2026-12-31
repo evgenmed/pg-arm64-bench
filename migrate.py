@@ -23,6 +23,34 @@ SSH = ["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
        "-oServerAliveCountMax=3", "-oForwardAgent=no"]
 
 
+def notify(message):
+    """Optional, best effort. Never print Telegram URLs, responses or secrets."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not (token or chat):
+        return False
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not chat:
+        print("Telegram: check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID", file=sys.stderr)
+        return False
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=json.dumps({"chat_id": chat, "text": message}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            if json.load(response).get("ok") is True:
+                return True
+    except Exception:
+        # Even the exception text may contain the bot token.
+        pass
+    print("Telegram: delivery failed", file=sys.stderr)
+    return False
+
+
+class BenchmarkFailed(RuntimeError):
+    pass
+
+
 def check(ok, why):
     if not ok:
         raise RuntimeError(why)
@@ -85,7 +113,7 @@ def ssh(host, script, timeout=180):
     alias, ip = host
     return subprocess.run(SSH + ["-oHostKeyAlias=" + alias, "root@" + ip, "bash -se"],
                           input="set -o pipefail\n" + script + "\n", text=True,
-                          env={k:v for k,v in os.environ.items() if k != "HCLOUD_TOKEN"},
+                          env={k:v for k,v in os.environ.items() if k not in ("HCLOUD_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")},
                           stdout=subprocess.PIPE, check=True, timeout=timeout).stdout.strip()
 
 
@@ -132,16 +160,26 @@ runuser -u postgres -- env PGDATABASE=probe_test PGPORT=5432 nice -n 19 python3 
     return {k: float(m[k]) for k in ("pipe_us_med", "loop_ms", "sql_ms")}
 
 
-def bench(src, dst):
+def bench(src, dst, label):
     a, b = [], []
     for i in range(7):
         for h, values in ([(src, a), (dst, b)] if i % 2 == 0 else [(dst, b), (src, a)]):
             values.append(sample(h))
-    for k in a[0]:
+    lines, failed = [], []
+    for k, title in [("pipe_us_med", "Ping-pong, мкс"), ("loop_ms", "Цикл, мс"),
+                     ("sql_ms", "SQL, мс")]:
         old, new = [statistics.median(row[k] for row in group) for group in (a, b)]
         print(k, old, new, flush=True)
-        check(0 < new <= old * (1.5 if k == "pipe_us_med" else 1.1),
-              "benchmark failed: " + k)
+        ok = 0 < new <= old * (1.5 if k == "pipe_us_med" else 1.1)
+        if not ok:
+            failed.append(k)
+        change = f" ({(new/old-1)*100:+.1f}%)" if old else ""
+        lines.append(f"{title}  {old:g} → {new:g}{change}" + ("" if ok else " ❌"))
+    result = ("❌ Тест не пройден. Подготовка остановлена. ВМ остаётся платной."
+              if failed else "✅ Тест пройден. Далее – предварительная синхронизация.")
+    notify("\n".join([label, result, "Медианы 7 замеров, CAX11 → CAX21", *lines]))
+    if failed:
+        raise BenchmarkFailed("benchmark failed: " + ", ".join(failed))
 
 
 def sync(src, dst, stage, final=False):
@@ -178,6 +216,8 @@ def watch(args, file, config):
             result = api("server_types?name=cax21")["server_types"]
             target, = [t for t in result if t["name"] == "cax21"]
             if any(x["name"] == loc and x["available"] is True for x in target["locations"]):
+                notify(f"🟢 CAX21 доступна в {loc} для CAX11 #{old}. "
+                       "Запускаю создание. Ресурсы ещё не зарезервированы.")
                 break
             reason = f"CAX21 unavailable in {loc}"
         except (TemporaryReadError, urllib.error.URLError, TimeoutError) as exc:
@@ -304,13 +344,16 @@ test "$(cat /etc/postgresql/16/main/start.conf | grep -v '^#' | xargs)" = auto
     check(ident.isdigit(), "invalid system identifier")
     if args.step == "prepare":
         st["system_id"] = ident
-        bench(src, dst)
+        bench(src, dst, f"Hetzner #{old} → #{new}")
         st.update(temp=temp, dst=dst[1])
         save("staging")
         ssh(dst, f"mkdir -m700 {stage}")
         sync(src, dst, stage)
         st["at"] = time.time()
         save("ready")
+        deadline = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(st["at"] + 3600))
+        notify(f"✅ CAX11 #{old} → CAX21 #{new}. Предварительная копия готова. "
+               f"Рабочий сервер и IP не переключены. Запустите cutover вручную до {deadline}.")
         return
     check(st["system_id"] == ident, "source cluster changed")
     ssh(dst, f"test -d {stage} && test ! -L {stage}")
@@ -371,15 +414,27 @@ exit 1""")
 if __name__ == "__main__":
     os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("step", choices=["watch", "plan", "create", "prepare", "cutover", "status"])
+    p.add_argument("step", choices=["telegram-test", "watch", "plan", "create", "prepare", "cutover", "status"])
     p.add_argument("--config", default="migration.json")
     p.add_argument("--confirm")
     args = p.parse_args()
+    if args.step == "telegram-test":
+        if not notify("🔔 Hetzner CAX11 → CAX21. Проверка уведомлений. Миграция не запущена."):
+            sys.exit("Check Telegram settings and connectivity.")
+        sys.exit(0)
     file = Path(args.config).resolve().with_suffix(".state")
     with file.with_suffix(".lock").open("a") as lock:
         try:
             if args.step != "status":
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            main(args, file)
+            try:
+                main(args, file)
+            except BenchmarkFailed:
+                raise
+            except Exception:
+                if args.step in ("watch", "prepare"):
+                    notify(f"⚠️ Ошибка на этапе {args.step}. Проверьте журнал, status "
+                           "и Hetzner Console. Созданная ВМ может оставаться платной.")
+                raise
         except Exception as exc:
             sys.exit(f"STOP: {exc}. Inspect status and MIGRATION.md before recovery.")
