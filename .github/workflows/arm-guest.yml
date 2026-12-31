@@ -53,7 +53,7 @@ jobs:
           mkdir /dev/shm
           mount -t tmpfs tmpfs /dev/shm
           chmod 1777 /tmp /dev/shm
-          export HOME=/tmp LC_ALL=C N=1 ROUND=$(cat /round)
+          export HOME=/tmp LC_ALL=C N=5 ROUND=$(cat /round)
           cd /tmp
           cp /cpu_probe.py .
           uname -a
@@ -66,7 +66,7 @@ jobs:
           os.setgid(1000)
           os.setuid(1000)
           sp.run(['initdb','-D','/tmp/db','-U','bench','-A','trust','--no-locale','-E','UTF8'],check=True)
-          sp.run(['pg_ctl','-D','/tmp/db','-o',"-h '' -k /tmp -c shared_buffers=768MB -c autovacuum=off -c jit=off",'-w','start'],check=True)
+          sp.run(['pg_ctl','-D','/tmp/db','-o',"-h '' -k /tmp -c shared_buffers=768MB -c autovacuum=off -c jit=off -c checkpoint_timeout=20min",'-w','start'],check=True)
           sp.run(['python3','-u','/bench.py'],check=True)
           sp.run(['pg_ctl','-D','/tmp/db','-m','fast','stop'],check=True)
           ENTRY
@@ -80,7 +80,7 @@ jobs:
           LOG = sys.argv[1] if len(sys.argv) > 1 else "cpu_probe.log"
           STATE = LOG + ".stat"
 
-          def ping_pong_us(round_trips=4000):
+          def ping_pong_us(round_trips=100):
               to_child_r, to_child_w = os.pipe()
               to_parent_r, to_parent_w = os.pipe()
               if os.fork() == 0:
@@ -117,7 +117,7 @@ jobs:
           pings = [ping_pong_us() for _ in range(6)]
           started = time.perf_counter()
           x = 0
-          for i in range(2_000_000):
+          for i in range(20_000):
               x += i * i % 7
           loop = (time.perf_counter() - started) * 1000
           busy, steal = cpu_shares()
@@ -145,7 +145,7 @@ jobs:
           pid=db.get_backend_pid()
           os.sched_setaffinity(pid,{A,B})
           print(db.server_version,os.sched_getaffinity(pid),os.getpriority(os.PRIO_PROCESS,pid))
-          c.execute('set max_parallel_workers_per_gather=0; set jit=off;create unlogged table if not exists bench as select i,i%1000 v from generate_series(1,3000000) i')
+          c.execute('set max_parallel_workers_per_gather=0; set jit=off;create unlogged table if not exists bench as select i,i%1000 v from generate_series(1,30000) i')
           q='select i,v from bench where v<100'
           c.execute(q)
           c.execute('explain (analyze,buffers,timing off) '+q)
@@ -154,26 +154,26 @@ jobs:
           def stat():return list(map(int,open(f'/proc/{pid}/schedstat').read().split()[:2]))
           rows={}
           rand=random.Random(17)
-          for i in [int(os.environ["ROUND"])]:
+          for i in range(N):
            keys=[(k,n) for k in [0,1,3] for n in [0,19]]
            rand.seed(17+i);rand.shuffle(keys)
            for k,n in keys:
             print('LOAD',k)
-            time.sleep(.5)
+            time.sleep(.8)
             def sql():
              a=stat();t=time.perf_counter();c.execute(q);ms=1000*(time.perf_counter()-t);b=stat()
              return [round(ms,1)]+[round((l-h)/1e6,1) for h,l in zip(a,b)]
             def test():
-             return sp.check_output(['nice','-n',str(n),sys.executable,'cpu_probe.py'],text=True,timeout=200)
+             return sp.check_output(['nice','-n',str(n),sys.executable,'-S','cpu_probe.py'],text=True,timeout=200)
             if i%2:res=sql()
             s=test()
             if not i%2:res=sql()
             r=list(map(int,re.findall(r'=(\d+)',s)[:3]))+res
-            print('RESULT',i,k,n,*r)
+            print('RESULT',i,k,n,*r,open('cpu_probe.log').read().splitlines()[-1].split()[-1])
           print('LOAD 0')
           time.sleep(.5)
           db.close()
-          def ping_pong_us(round_trips=4000):
+          def ping_pong_us(round_trips=100):
               os.sched_setaffinity(0,{A})
               to_child_r, to_child_w = os.pipe()
               to_parent_r, to_parent_w = os.pipe()
@@ -194,7 +194,7 @@ jobs:
               return elapsed / round_trips * 1e6
 
 
-          for i in [int(os.environ["ROUND"])]:
+          for i in range(N):
            for dest in ([A,B] if i%2==0 else [B,A]):
             print('placement',A,dest,round(st.median([ping_pong_us() for j in range(6)]),3))
           print("MEASURED")
@@ -205,7 +205,7 @@ jobs:
           cpus=sorted(os.sched_getaffinity(0))
           assert len(cpus)>=4
           os.sched_setaffinity(0,cpus[2:])
-          vm=sp.Popen('qemu-system-aarch64 -name armpg,debug-threads=on -qmp unix:qmp.sock,server=on,wait=off -machine virt,gic-version=3 -cpu max -accel tcg,thread=multi -smp 2 -m 4096 -nodefaults -display none -serial stdio -no-reboot -nic none -kernel Image -initrd guest.cpio'.split()+['-append','console=ttyAMA0 rdinit=/init panic=1 quiet'],stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,errors='replace')
+          vm=sp.Popen('qemu-system-aarch64 -name armpg,debug-threads=on -qmp unix:qmp.sock,server=on,wait=off -machine virt,gic-version=3 -cpu cortex-a72 -accel tcg,thread=multi -smp 2 -m 4096 -nodefaults -display none -serial stdio -no-reboot -nic none -kernel Image -initrd guest.cpio'.split()+['-append','console=ttyAMA0 rdinit=/init panic=1 quiet'],stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,errors='replace')
           jobs=[]
           def clear():
            for p in jobs:p.terminate();p.wait()
