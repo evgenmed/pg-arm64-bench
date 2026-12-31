@@ -1,0 +1,31 @@
+name: ARM64 nested virtualization check
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/arm-kvm-check.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    steps:
+      - name: Verify KVM availability on ARM
+        run: |
+          uname -smr
+          lscpu | grep -E 'Model name|Hypervisor|Virtualization|CPU\(s\)' || true
+          systemd-detect-virt || true
+          ls -l /dev/kvm || true
+          ls /sys/module/kvm || true
+          grep -E '^CONFIG_KVM=' /boot/config-$(uname -r) || true
+          sudo dmesg | grep -iE 'kvm:|HYP mode|EL2|started at EL' | tail -15 || true
+          sudo python3 - <<'PY'
+          import fcntl, os
+          try:
+              fd = os.open('/dev/kvm',os.O_RDWR)
+              print('KVM API',fcntl.ioctl(fd,0xae00,0))
+              vm = fcntl.ioctl(fd,0xae01,0)
+              print('KVM_CREATE_VM succeeded')
+              os.close(vm)
+          except OSError as e:
+              print('KVM unavailable:',e)
+          PY
