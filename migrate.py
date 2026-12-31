@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""CAX11 -> CAX21. Read MIGRATION.md before use. Linux, Python 3.10+."""
+import argparse
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+
+HERE = Path(__file__).resolve().parent
+PG = "/var/lib/postgresql/16/main"
+UNIT = "postgresql@16-main"
+SSH = ["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+       "-oUpdateHostKeys=no", "-oConnectTimeout=8", "-oServerAliveInterval=15",
+       "-oServerAliveCountMax=3", "-oForwardAgent=no"]
+
+
+def check(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def api(path, body=None):
+    request = urllib.request.Request(
+        "https://api.hetzner.cloud/v1/" + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + os.environ["HCLOUD_TOKEN"],
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{path}: HTTP {e.code}: {e.read(600)!r}") from e
+
+
+def wait(fn, seconds=300):
+    end = time.monotonic() + seconds
+    while not fn():
+        check(time.monotonic() < end, "timeout; inspect actual state before retry")
+        time.sleep(3)
+
+
+def action(path, body=None):
+    a = api(path, body or {})["action"]
+    print(path, "action", a["id"], flush=True)
+
+    def done():
+        result = api(f"actions/{a['id']}")["action"]
+        check(result["status"] != "error", result.get("error"))
+        return result["status"] == "success"
+    wait(done, 900)
+
+
+def server(i):
+    return api(f"servers/{i}")["server"]
+
+
+def primary(i):
+    return api(f"primary_ips/{i}")["primary_ip"]
+
+
+def address(s):
+    return str(ipaddress.IPv4Address(s["public_net"]["ipv4"]["ip"]))
+
+
+def ssh(host, script, timeout=180):
+    alias, ip = host
+    return subprocess.run(SSH + ["-oHostKeyAlias=" + alias, "root@" + ip, "bash -se"],
+                          input="set -o pipefail\n" + script + "\n", text=True,
+                          env={k:v for k,v in os.environ.items() if k != "HCLOUD_TOKEN"},
+                          stdout=subprocess.PIPE, check=True, timeout=timeout).stdout.strip()
+
+
+def persist(file, state, phase):
+    state["phase"] = phase
+    tmp = file.with_suffix(".tmp")
+    with tmp.open("w") as out:
+        json.dump(state, out, indent=2)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, file)
+    print(phase, flush=True)
+
+
+def inspect(host):
+    return ssh(host, f"""test "$(uname -m)" = aarch64
+test "$(realpath {PG})" = {PG}
+test -z "$(find {PG} -type l -print -quit)"
+test "$(pg_lsclusters -h | wc -l)" -eq 1
+systemctl is-active --quiet {UNIT}
+command -v rsync >/dev/null
+test "$(runuser -u postgres -- psql -XAtw -p 5432 -d postgres -c 'show data_directory')" = {PG}
+test "$(runuser -u postgres -- psql -XAtw -p 5432 -d postgres -c 'select pg_is_in_recovery()')" = f
+cat {PG}/PG_VERSION
+/usr/lib/postgresql/16/bin/postgres --version
+id -u postgres
+id -g postgres
+python3 --version
+sha256sum /etc/postgresql/16/main/{{postgresql.conf,pg_hba.conf,pg_ident.conf}}
+""")
+
+
+def sample(host):
+    probe = (HERE / "cpu_probe.py").read_text()
+    line = ssh(host, """d=$(mktemp -d)
+trap 'rm -f "$d/test" "$d/test.stat"; rmdir "$d"' EXIT
+chown postgres "$d"
+runuser -u postgres -- env PGDATABASE=probe_test PGPORT=5432 nice -n 19 python3 - "$d/test" <<'END_PROBE'
+""" + probe + "\nEND_PROBE")
+    print(host[0], line, flush=True)
+    m = dict(x.split("=", 1) for x in line.split() if "=" in x)
+    check(m["sql_ram"] == "1" and m["nice"] == "19" and m["sql_rows"] == "30000",
+          "invalid benchmark")
+    return {k: float(m[k]) for k in ("pipe_us_med", "loop_ms", "sql_ms")}
+
+
+def bench(src, dst):
+    a, b = [], []
+    for i in range(7):
+        for h, values in ([(src, a), (dst, b)] if i % 2 == 0 else [(dst, b), (src, a)]):
+            values.append(sample(h))
+    for k in a[0]:
+        old, new = [statistics.median(row[k] for row in group) for group in (a, b)]
+        print(k, old, new, flush=True)
+        check(0 < new <= old * (1.5 if k == "pipe_us_med" else 1.1),
+              "benchmark failed: " + k)
+
+
+def sync(src, dst, stage, final=False):
+    # Only the newly created staging directory is ever a deletion target.
+    check(re.fullmatch(re.escape(PG) + r"[.]incoming-[0-9]+", stage), "bad path")
+    transport = shlex.join(SSH + ["-oHostKeyAlias=cax-new", "-oIdentitiesOnly=yes",
+                                  "-i", "/root/.ssh/cax-transfer"])
+    base = (f"rsync -aH --numeric-ids --delete --timeout=120 -e {shlex.quote(transport)} "
+            f"{PG}/ root@{dst[1]}:{stage}/")
+    start = time.monotonic()
+    if final:
+        cmd = base.replace("rsync ", "rsync --checksum ")
+        ssh(src, cmd, 14400)
+        diff = ssh(src, cmd.replace("rsync ", "rsync -ni "), 14400)
+        check(not diff, "final rsync still differs")
+    else:
+        ssh(src, base + " || test $? = 24", 14400)
+    print("sync seconds", round(time.monotonic() - start, 1), flush=True)
+
+
+def main(args, file):
+    c = json.loads(Path(args.config).read_text())
+    old, snap, fw, key = [int(c[k]) for k in ("source", "snapshot", "firewall", "ssh_key")]
+    apps = c["services"]
+    check(isinstance(apps, list) and apps and all(
+        re.fullmatch(r"[a-zA-Z0-9_@.-]+[.]service", s) and not s.startswith(("-", "postgres"))
+        for s in apps), "specify application systemd services")
+    units = shlex.join(apps)
+    path = c["health"]
+    check(re.fullmatch(r"/[a-zA-Z0-9_./-]*", path), "bad health path")
+    st = json.loads(file.read_text()) if file.exists() else {}
+    if st:
+        check(st["config"] == c, "config changed")
+    def save(phase):
+        persist(file, st, phase)
+    if args.step == "status":
+        print(st.get("phase", "new"))
+        for i in [old, st.get("target")]:
+            if i:
+                obj = server(i)
+                print(i, obj["status"], obj["server_type"]["name"], obj["public_net"]["ipv4"])
+        return
+    s = server(old)
+    loc = s["location"]["name"]
+    ip = s["public_net"]["ipv4"]["id"]
+    src = ("cax-old", address(s))
+    check(s["status"] == "running" and s["server_type"]["name"] == "cax11"
+          and not s["volumes"] and primary(ip)["assignee_id"] == old,
+          "expected running CAX11 with local storage and Primary IPv4")
+    if args.step in ("plan", "create"):
+        check(not st, "state already exists")
+        img = api(f"images/{snap}")["image"]
+        check(img["type"] == "snapshot" and img["architecture"] == "arm"
+              and img["status"] == "available", "need prepared ARM snapshot")
+        types = api("server_types?name=cax21")["server_types"]
+        t, = [x for x in types if x["name"] == "cax21"]
+        check(any(x["name"] == loc and x["available"] for x in t["locations"]),
+              "CAX21 unavailable in " + loc)
+        print("source", old, loc, src[1], "snapshot", snap, "firewall", fw)
+        if args.step == "plan":
+            return
+        check(args.confirm == f"CREATE-{old}", "paid creation requires confirmation")
+        st.update(config=c, ip=ip, source_ip=src[1], location=loc)
+        save("creating")
+        created = api("servers", dict(name=f"cax-test-{old}", server_type="cax21",
+            image=snap, location=loc, ssh_keys=[key], firewalls=[{"firewall": fw}],
+            public_net={"enable_ipv4": True, "enable_ipv6": False},
+            start_after_create=True))
+        st["target"] = created["server"]["id"]
+        save("created")
+        print("target", st["target"], "verify cloud actions, firewall and SSH keys")
+        return
+    new = st["target"]
+    d = server(new)
+    temp = d["public_net"]["ipv4"]["id"]
+    dst = ("cax-new", address(d))
+    check(old != new and st["ip"] == ip and st["source_ip"] == src[1]
+          and d["location"]["name"] == loc == st["location"]
+          and d["server_type"]["name"] == "cax21" and d["status"] == "running"
+          and d["image"]["id"] == snap and not d["volumes"] and temp != ip
+          and primary(temp)["assignee_id"] == new
+          and any(f["id"] == fw and f["status"] == "applied" for f in d["public_net"]["firewalls"]),
+          "unexpected target or IP")
+    stage = PG + ".incoming-" + str(new)
+    backup = PG + ".probe-" + str(new)
+    if args.step == "prepare":
+        check(st["phase"] == "created", "wrong phase")
+    else:
+        check(st["phase"] == "ready" and st["temp"] == temp and st["dst"] == dst[1]
+              and 0 <= time.time() - st["at"] < 3600
+              and args.confirm == f"MOVE-{old}-{new}", "not ready, expired or missing confirmation")
+    check(inspect(src) == inspect(dst), "different PG config, UID, version or Python")
+    ssh(dst, f"""for u in {units}; do
+  test "$(systemctl is-enabled "$u" || true)" = masked
+  test "$(systemctl is-active "$u" || true)" = inactive
+done
+test ! -e {backup}
+test "$(cat /etc/postgresql/16/main/start.conf | grep -v '^#' | xargs)" = auto
+""")
+    ssh(src, f"for u in {units}; do systemctl is-active --quiet \"$u\"; done")
+    ident = ssh(src, "runuser -u postgres -- psql -XAtw -p 5432 -d postgres -c 'select system_identifier from pg_control_system()'")
+    check(ident.isdigit(), "invalid system identifier")
+    if args.step == "prepare":
+        st["system_id"] = ident
+        bench(src, dst)
+        st.update(temp=temp, dst=dst[1])
+        save("staging")
+        ssh(dst, f"mkdir -m700 {stage}")
+        sync(src, dst, stage)
+        st["at"] = time.time()
+        save("ready")
+        return
+    check(st["system_id"] == ident, "source cluster changed")
+    ssh(dst, f"test -d {stage} && test ! -L {stage}")
+    sync(src, dst, stage)
+    ssh(dst, f"systemctl stop {UNIT}\ntest ! -e {PG}/postmaster.pid")
+    ssh(src, f"test -z \"$(find {PG} -type l -print -quit)\"")
+    check(primary(ip)["assignee_id"] == old and primary(temp)["assignee_id"] == new,
+          "IP assignment changed")
+    save("stopping-source")
+    ssh(src, f"""systemctl stop {units}\nsystemctl stop {UNIT}\ntest ! -e {PG}/postmaster.pid\ntest -z "$(find {PG} -type l -print -quit)" """)
+    save("final-sync")
+    sync(src, dst, stage, True)
+    ssh(dst, f"""test ! -e {PG}/postmaster.pid
+test ! -e {stage}/postmaster.pid
+LC_ALL=C /usr/lib/postgresql/16/bin/pg_controldata {stage} | grep -Eq '^Database cluster state: +shut down$'
+mv -T {PG} {backup}
+mv -T {stage} {PG}
+sync""")
+    check(ssh(src, f"test ! -e {PG}/postmaster.pid && echo stopped") == "stopped",
+          "source restarted")
+    for i in (old, new):
+        save(f"shutdown-{i}")
+        action(f"servers/{i}/actions/shutdown")
+        wait(lambda: server(i)["status"] == "off")
+    for i, owner in ((temp, new), (ip, old)):
+        check(primary(i)["assignee_id"] == owner, "IP owner changed")
+        save(f"unassign-{i}")
+        action(f"primary_ips/{i}/actions/unassign")
+    save("assigning")
+    action(f"primary_ips/{ip}/actions/assign", {"assignee_id": new, "assignee_type": "server"})
+    check(primary(ip)["assignee_id"] == new and server(old)["status"] == "off", "ownership")
+    save("booting")
+    action(f"servers/{new}/actions/poweron")
+    live = ("cax-new", src[1])
+    def online():
+        try:
+            ssh(live, "true", 15)
+            return True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+    wait(online)
+    save("checking-db")
+    ssh(live, f"""systemctl start {UNIT}
+test "$(runuser -u postgres -- psql -XAtw -p 5432 -d postgres -c 'select pg_is_in_recovery()')" = f""")
+    check(ssh(live, "runuser -u postgres -- psql -XAtw -p 5432 -d postgres -c 'select system_identifier from pg_control_system()'") == ident,
+          "wrong cluster after boot")
+    check(server(old)["status"] == "off", "source may have restarted")
+    save("starting-app")
+    ssh(live, f"systemctl unmask {units}\nsystemctl enable --now {units}")
+    ssh(live, f"""for i in {{1..20}}; do
+  if test "$(curl -sS -o /dev/null -w '%{{http_code}}' --max-time 5 http://127.0.0.1{path})" = 200; then exit 0; fi
+  sleep 2
+done
+exit 1""")
+    save("local-health-ok")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("step", choices=["plan", "create", "prepare", "cutover", "status"])
+    p.add_argument("--config", default="migration.json")
+    p.add_argument("--confirm")
+    args = p.parse_args()
+    file = Path(args.config).resolve().with_suffix(".state")
+    with file.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            main(args, file)
+        except Exception as exc:
+            sys.exit(f"STOP: {exc}. Inspect status and MIGRATION.md before recovery.")
