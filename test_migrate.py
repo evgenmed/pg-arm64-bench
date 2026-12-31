@@ -11,6 +11,9 @@ import migrate as m
 
 class Migration(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(m.os.environ, TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID="")
+        env.start()
+        self.addCleanup(env.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.file = Path(tmp.name) / "mig.state"
@@ -161,3 +164,44 @@ class Migration(unittest.TestCase):
         self.assertEqual(len(attempts), 2)
         delay.assert_called_once_with(3)
         self.assertEqual(self.posts, ["servers"])
+
+    def test_notifications_in_order(self):
+        with patch.object(m, "notify") as send:
+            self.step("watch", "WATCH-1")
+        messages = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(len(messages), 3)
+        self.assertIn("hel1", messages[0])
+        for value in ("Ping-pong", "Цикл", "SQL", "Тест пройден"):
+            self.assertIn(value, messages[1])
+        self.assertIn("cutover", messages[2])
+        self.assertIn("UTC", messages[2])
+
+    def test_failed_bench_no_ready(self):
+        self.slow = True
+        with patch.object(m, "notify") as send, self.assertRaises(m.BenchmarkFailed):
+            self.ready()
+        send.assert_called_once()
+        self.assertIn("Тест не пройден", send.call_args.args[0])
+        self.assertIn("10 → 20 (+100.0%)", send.call_args.args[0])
+
+    @patch.dict(m.os.environ, TELEGRAM_BOT_TOKEN="123:secret", TELEGRAM_CHAT_ID="-42")
+    def test_telegram_timeout_is_nonfatal(self):
+        import io
+        with (patch.object(m.urllib.request, "urlopen", side_effect=TimeoutError("123:secret")),
+              patch.object(m.sys, "stderr", new_callable=io.StringIO) as err):
+            self.ready()
+            self.assertNotIn("secret", err.getvalue())
+            self.assertIn("delivery failed", err.getvalue())
+        self.assertEqual(json.loads(self.file.read_text())["phase"], "ready")
+
+    def test_telegram_request(self):
+        import io
+        with patch.object(m.urllib.request, "urlopen") as post:
+            self.assertFalse(m.notify("disabled"))
+            post.assert_not_called()
+            post.return_value = io.BytesIO(b'{"ok":true}')
+            with patch.dict(m.os.environ, TELEGRAM_BOT_TOKEN="123:test", TELEGRAM_CHAT_ID="42"):
+                self.assertTrue(m.notify("Тест"))
+            req = post.call_args.args[0]
+            self.assertEqual(req.get_method(), "POST")
+            self.assertEqual(json.loads(req.data), {"chat_id": "42", "text": "Тест"})
