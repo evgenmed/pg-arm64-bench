@@ -1,0 +1,206 @@
+name: PostgreSQL ARM64 benchmark
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/pg-arm64.yml'
+permissions: {}
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Verify native ARM64 and log CPU identification
+        shell: bash
+        run: |
+          uname -m
+          test "$(uname -m)" = aarch64
+          lscpu
+          head -n 22 /proc/cpuinfo
+          cat /sys/devices/system/cpu/cpu0/regs/identification/midr_el1 || true
+      - name: Install benchmark dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-16 python3-psycopg2 util-linux
+      - name: Run 30 paired SQL tests and 10 placement tests
+        shell: bash
+        run: |
+          export PATH=/usr/bin:/bin PGBIN=/usr/lib/postgresql/16/bin
+          cat > "$RUNNER_TEMP/probe.sh" <<'PROBE_SCRIPT'
+          #!/usr/bin/env bash
+          # Only for an idle, authorized test machine. Do not run on production.
+          # Debian/Ubuntu: postgresql (server binaries), python3-psycopg2, util-linux.
+          # bash ampere_probe.sh [--quick]   |   PGBIN=/usr/lib/postgresql/16/bin bash ampere_probe.sh
+          set -euo pipefail
+          umask 077
+          [[ $EUID != 0 ]] || { echo 'Run as an unprivileged user, not root.'; exit 1; }
+          N=5
+          if [[ ${1:-} == --quick ]]; then N=1; elif (( $# )); then exit 2; fi
+          export N
+          for x in taskset nice python3; do command -v "$x" >/dev/null; done
+          python3 -c 'import psycopg2,os; assert len(os.sched_getaffinity(0))>=2 and os.nice(0)==0, "Need 2 vCPUs and nice 0"'
+          D=${PGBIN:-}
+          if [[ -z $D ]]; then
+           D=$(pg_config --bindir 2>/dev/null || true)
+           if [[ ! -x $D/initdb ]]; then D=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1 || true); fi
+          fi
+          [[ -x $D/initdb && -x $D/pg_ctl ]] || { echo 'Set PGBIN to PostgreSQL 16 bin directory'; exit 2; }
+          out=$(mktemp "$PWD/ampere_$(date -u +%Y%m%dT%H%M%SZ)_XXXXXX.txt")
+          echo "$out"
+          work=$(mktemp -d /tmp/cpubench.XXXXXXXX)
+          cd "$work"
+          cleanup(){
+           if [[ -e db/postmaster.pid ]]; then "$D/pg_ctl" -D "$work/db" -m fast -w stop >/dev/null || { echo "Check temporary server in $work"; return; }; fi
+           rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM HUP
+          unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGSERVICE PGSERVICEFILE PGOPTIONS PGPASSWORD PGDATA
+          python3 -c 'import secrets; print(secrets.token_hex(24))' > pw
+          "$D/initdb" -D "$work/db" -U benchuser --pwfile=pw -A scram-sha-256 --no-locale -E UTF8 >/dev/null
+          port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+          export BENCH_PORT=$port
+          "$D/pg_ctl" -D "$work/db" -l "$work/server.log" -o "-k '' -h 127.0.0.1 -p $port -c shared_buffers=768MB -c autovacuum=off" -w start >/dev/null || { tail server.log; exit 1; }
+          cat >cpu_probe.py <<'PROBE'
+          import json
+          import os
+          import statistics
+          import sys
+          import time
+
+          LOG = sys.argv[1] if len(sys.argv) > 1 else "cpu_probe.log"
+          STATE = LOG + ".stat"
+
+          def ping_pong_us(round_trips=4000):
+              to_child_r, to_child_w = os.pipe()
+              to_parent_r, to_parent_w = os.pipe()
+              if os.fork() == 0:
+                  for _ in range(round_trips):
+                      os.read(to_child_r, 1)
+                      os.write(to_parent_w, b"x")
+                  os._exit(0)
+              started = time.perf_counter()
+              for _ in range(round_trips):
+                  os.write(to_child_w, b"x")
+                  os.read(to_parent_r, 1)
+              elapsed = time.perf_counter() - started
+              os.wait()
+              for fd in (to_child_r, to_child_w, to_parent_r, to_parent_w):
+                  os.close(fd)
+              return elapsed / round_trips * 1e6
+
+          def cpu_shares():
+              now = list(map(int, open("/proc/stat").readline().split()[1:9]))
+              busy = steal = "-"
+              try:
+                  before = json.load(open(STATE))
+                  delta = [a - b for a, b in zip(now, before)]
+                  total = sum(delta)
+                  if total > 0:
+                      idle, iowait, stolen = delta[3], delta[4], delta[7]
+                      busy = "%.0f" % (100 * (total - idle - iowait) / total)
+                      steal = "%.1f" % (100 * stolen / total)
+              except (OSError, ValueError):
+                  pass
+              json.dump(now, open(STATE, "w"))
+              return busy, steal
+
+          pings = [ping_pong_us() for _ in range(6)]
+          started = time.perf_counter()
+          x = 0
+          for i in range(2_000_000):
+              x += i * i % 7
+          loop = (time.perf_counter() - started) * 1000
+          busy, steal = cpu_shares()
+          line = "%s pipe_us_med=%.0f pipe_us_max=%.0f loop_ms=%.0f load=%s busy=%s%% steal=%s%%\n" % (
+              time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              statistics.median(pings),
+              max(pings),
+              loop,
+              open("/proc/loadavg").read().split()[0],
+              busy,
+              steal,
+          )
+          open(LOG, "a").write(line)
+          sys.stdout.write(line)
+          PROBE
+          {
+          uname -smr
+          python3 -V
+          "$D/postgres" --version
+          lscpu 2>/dev/null | grep -Ei 'model name|architecture|hypervisor|vendor ID' || :
+          grep -Em 4 'CPU implementer|CPU part|model name|Hardware' /proc/cpuinfo || :
+          python3 -u - <<'BENCH'
+          import os,subprocess as sp,psycopg2,time,statistics as st,re,sys,random,statistics
+          N=int(os.environ['N'])
+          A,B=sorted(os.sched_getaffinity(0))[:2]
+          print('vCPU',A,B,'repeats',N)
+          db=psycopg2.connect(host='127.0.0.1',port=os.environ['BENCH_PORT'],dbname='postgres',user='benchuser',password=open('pw').read().strip())
+          print('workers nice pipe_us_med pipe_us_max loop_ms sql_ms backend_cpu_ms runqueue_ms')
+          db.autocommit=True
+          c=db.cursor()
+          pid=db.get_backend_pid()
+          os.sched_setaffinity(pid,{A,B})
+          print(db.server_version,os.sched_getaffinity(pid),os.getpriority(os.PRIO_PROCESS,pid))
+          c.execute('set max_parallel_workers_per_gather=0; set jit=off;create unlogged table if not exists bench as select i,i%1000 v from generate_series(1,3000000) i')
+          q='select i,v from bench where v<100'
+          c.execute(q)
+          c.execute('explain (analyze,buffers,timing off) '+q)
+          plan=str(c.fetchall()); print(plan)
+          if 'read=' in plan.split('Planning:')[0]: raise RuntimeError('Table not fully cached')
+          def stat():return list(map(int,open(f'/proc/{pid}/schedstat').read().split()[:2]))
+          rows={}
+          rand=random.Random(17)
+          for i in range(N):
+           keys=[(k,n) for k in range(3) for n in [0,19]]
+           rand.shuffle(keys)
+           for k,n in keys:
+            jobs=[sp.Popen(['taskset','-c',str((A,B)[j]),'nice','-n','15',sys.executable,'-c','import signal;signal.alarm(160)\nwhile True: pass']) for j in range(k)]
+            try:
+             time.sleep(.06)
+             def sql():
+              a=stat();t=time.perf_counter();c.execute(q);ms=1000*(time.perf_counter()-t);b=stat()
+              return [round(ms,1)]+[round((l-h)/1e6,1) for h,l in zip(a,b)]
+             if i%2:res=sql()
+             s=sp.check_output(['taskset','-c',f'{A},{B}','nice','-n',str(n),sys.executable,'cpu_probe.py'],text=True,timeout=120)
+             if not i%2:res=sql()
+             r=list(map(int,re.findall(r'=(\d+)',s)[:3]))+res
+             print(k,n,*r)
+             rows.setdefault((k,n),[]).append(r)
+            finally:
+             for j in jobs:j.terminate();j.wait()
+          for a,b in sorted(rows.items()):print('med',a,list(map(st.median,zip(*b))))
+
+          db.close()
+          def ping_pong_us(round_trips=4000):
+              os.sched_setaffinity(0,{A})
+              to_child_r, to_child_w = os.pipe()
+              to_parent_r, to_parent_w = os.pipe()
+              if os.fork() == 0:
+                  os.sched_setaffinity(0,{dest})
+                  for _ in range(round_trips):
+                      os.read(to_child_r, 1)
+                      os.write(to_parent_w, b"x")
+                  os._exit(0)
+              started = time.perf_counter()
+              for _ in range(round_trips):
+                  os.write(to_child_w, b"x")
+                  os.read(to_parent_r, 1)
+              elapsed = time.perf_counter() - started
+              os.wait()
+              for fd in (to_child_r, to_child_w, to_parent_r, to_parent_w):
+                  os.close(fd)
+              return elapsed / round_trips * 1e6
+
+
+          for i in range(N):
+           for dest in ([A,B] if i%2==0 else [B,A]):
+            print('placement',A,dest,round(st.median([ping_pong_us() for j in range(6)]),3))
+          print('COMPLETE')
+          BENCH
+          } | tee "$out"
+          PROBE_SCRIPT
+          bash "$RUNNER_TEMP/probe.sh"
+          test "$(tail -n 1 ampere_*.txt)" = COMPLETE
+          cat ampere_*.txt >> "$GITHUB_STEP_SUMMARY"
